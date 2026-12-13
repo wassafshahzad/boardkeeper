@@ -5,6 +5,10 @@ description = "A small agent that keeps a team's board honest before standup."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "githubkit>=0.17.1",
+    "hishel[async,httpx2]>=1.4.0",
+    "httpx2>=2.16.2",
+    "pydantic-settings>=2.16.4",
     "strands-agents>=1.68.0",
 ]
 
