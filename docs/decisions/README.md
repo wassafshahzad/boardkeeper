@@ -19,3 +19,4 @@ Copy `template.md` to `NNNN-short-title.md`.
 | 12 | How is untrusted issue text handled? | Open |
 | 13 | [How is the core kept separate from AWS?](0013-core-separate-from-aws.md) | Accepted |
 | 14 | Which open source license should Boardkeeper use? | Open |
+| 15 | [Plain Strands `Agent` or `strands-harness`?](0015-plain-strands-agent.md) | Accepted |

@@ -1,6 +1,7 @@
 """GitHubConnector tests. A mock transport answers every request, so nothing reaches GitHub."""
 
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx2
@@ -10,10 +11,12 @@ from pydantic import SecretStr
 from boardkeeper.github.errors import (
     GitHubAuthError,
     GitHubRequestError,
+    GitHubUnavailableError,
     IssueNotFoundError,
+    RateLimitedError,
 )
 from boardkeeper.github.filters import IssueFilter
-from boardkeeper.github.main import GitHubConnector, build_client
+from boardkeeper.github.main import API_VERSION, GitHubConnector, build_client
 from boardkeeper.settings import GitHubSettings
 
 API = "https://api.github.com"
@@ -171,7 +174,7 @@ def test_get_comments_reports_when_comments_were_cut_off() -> None:
     # Allow 2 comments, then return 3: the third shows there were more than the limit.
     handler = _comments_handler([_comment(1), _comment(2), _comment(3)])
 
-    comments = _connector(handler, per_page=2, max_comment_pages=1).get_comments(1)
+    comments = _connector(handler, comments_per_page=2, max_comment_pages=1).get_comments(1)
 
     assert comments.truncated
     assert [c.id for c in comments.items] == [1, 2]
@@ -243,3 +246,240 @@ def test_other_rejected_requests_raise_request_error() -> None:
 
     assert caught.value.status_code == 422
     assert not isinstance(caught.value, GitHubAuthError)
+
+
+# --- search_issues ---
+
+
+def _search_item(number: int, **extra: Any) -> dict[str, Any]:
+    return _issue(number, score=1.0, **extra)
+
+
+def _search_response(*items: dict[str, Any], total: int | None = None) -> httpx2.Response:
+    total_count = len(items) if total is None else total
+    body = {
+        "total_count": total_count,
+        "incomplete_results": False,
+        "items": list(items),
+        "search_type": "lexical",
+    }
+    return httpx2.Response(200, json=body)
+
+
+def test_search_sends_the_filter_as_one_query_for_this_repository() -> None:
+    requests: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return _search_response()
+
+    issue_filter = IssueFilter(
+        labels=("bug",),
+        unassigned=True,
+        created_after=datetime(2026, 12, 13, tzinfo=UTC),
+        sort="reactions",
+        limit=5,
+    )
+    _connector(handler).search_issues(issue_filter)
+
+    [request] = requests
+    assert request.url.path == "/search/issues"
+    params = request.url.params
+    assert params["q"] == (
+        'repo:o/r is:issue is:open label:"bug" no:assignee created:>=2026-12-13T00:00:00Z'
+    )
+    assert params["sort"] == "reactions"
+    assert params["order"] == "desc"
+    assert params["per_page"] == "5"
+    assert params["advanced_search"] == "true"
+    assert request.headers["X-GitHub-Api-Version"] == API_VERSION
+
+
+def test_search_returns_boardkeeper_issues_and_the_total_count() -> None:
+    reactions = {"url": "", "total_count": 7, "+1": 7, "-1": 0, "laugh": 0, "confused": 0}
+    reactions |= {"heart": 0, "hooray": 0, "eyes": 0, "rocket": 0}
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        items = (_search_item(3, reactions=reactions), _search_item(1))
+        return _search_response(*items, total=42)
+
+    result = _connector(handler).search_issues(IssueFilter(limit=2))
+
+    assert result.total_count == 42
+    assert not result.incomplete
+    assert [issue.number for issue in result.issues] == [3, 1]
+    assert result.issues[0].reaction_count == 7
+    assert result.issues[0].labels == ("bug", "needs triage")
+    assert result.issues[0].url == "https://github.com/o/r/issues/3"
+
+
+# --- get_labels ---
+
+
+def _label(label_id: int, name: str) -> dict[str, Any]:
+    return {
+        "id": label_id,
+        "node_id": f"L_{label_id}",
+        "url": f"{API}/repos/o/r/labels/{name}",
+        "name": name,
+        "description": None,
+        "color": "ededed",
+        "default": False,
+        "archived_at": None,
+        "archived_by": None,
+    }
+
+
+def _labels_handler(
+    pages: list[list[dict[str, Any]]],
+) -> Callable[[httpx2.Request], httpx2.Response]:
+    """Serves ``pages`` one by one, with a Link header to the next page, like GitHub."""
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        assert request.url.path == "/repos/o/r/labels"
+        page = int(request.url.params.get("page", "1"))
+        headers = {}
+        if page < len(pages):
+            next_url = f"{API}/repos/o/r/labels?per_page=100&page={page + 1}"
+            headers["link"] = f'<{next_url}>; rel="next"'
+        return httpx2.Response(200, json=pages[page - 1], headers=headers)
+
+    return handler
+
+
+def test_get_labels_reads_every_page() -> None:
+    handler = _labels_handler([[_label(1, "bug"), _label(2, "docs")], [_label(3, "help wanted")]])
+
+    labels = _connector(handler).get_labels()
+
+    assert labels.names == ("bug", "docs", "help wanted")
+    assert not labels.truncated
+
+
+def test_get_labels_reports_when_labels_were_cut_off() -> None:
+    first_page = [_label(i, f"label-{i}") for i in range(100)]
+    handler = _labels_handler([first_page, [_label(100, "one-too-many")]])
+
+    labels = _connector(handler, max_label_pages=1).get_labels()
+
+    assert len(labels.names) == 100
+    assert "one-too-many" not in labels.names
+    assert labels.truncated
+
+
+# --- retries ---
+
+
+@pytest.fixture
+def waits(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Records githubkit's waits between retries instead of sleeping."""
+    recorded: list[float] = []
+    monkeypatch.setattr("githubkit.core.time.sleep", recorded.append)
+    return recorded
+
+
+def _responses(
+    *answers: httpx2.Response | type[Exception],
+) -> tuple[Callable[[httpx2.Request], httpx2.Response], list[httpx2.Request]]:
+    """A handler that gives ``answers`` in order (an exception class is raised)."""
+    requests: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        answer = answers[len(requests)]
+        requests.append(request)
+        if isinstance(answer, httpx2.Response):
+            return answer
+        raise answer("simulated", request=request)  # type: ignore[call-arg]
+
+    return handler, requests
+
+
+def _rate_limited(retry_after_seconds: int) -> httpx2.Response:
+    headers = {"retry-after": str(retry_after_seconds)}
+    return httpx2.Response(403, headers=headers, json={"message": "You have exceeded a rate limit"})
+
+
+def test_a_short_rate_limit_is_waited_out_once(waits: list[float]) -> None:
+    handler, requests = _responses(_rate_limited(5), _search_response())
+
+    result = _connector(handler).search_issues(IssueFilter())
+
+    assert result.total_count == 0
+    assert len(requests) == 2
+    assert waits == [5]
+
+
+def test_a_long_rate_limit_fails_fast(waits: list[float]) -> None:
+    handler, requests = _responses(_rate_limited(3600))
+
+    with pytest.raises(RateLimitedError) as caught:
+        _connector(handler).search_issues(IssueFilter())
+
+    assert caught.value.retry_after == timedelta(hours=1)
+    assert len(requests) == 1
+    assert waits == []
+
+
+def test_a_rate_limit_is_waited_out_only_once(waits: list[float]) -> None:
+    handler, requests = _responses(_rate_limited(5), _rate_limited(5))
+
+    with pytest.raises(RateLimitedError):
+        _connector(handler).search_issues(IssueFilter())
+
+    assert len(requests) == 2
+
+
+def test_rate_limit_wait_follows_the_setting(waits: list[float]) -> None:
+    handler, requests = _responses(_rate_limited(5))
+
+    with pytest.raises(RateLimitedError):
+        _connector(handler, max_rate_limit_wait_seconds=0).search_issues(IssueFilter())
+
+    assert len(requests) == 1
+
+
+def test_server_errors_are_retried(waits: list[float]) -> None:
+    handler, requests = _responses(httpx2.Response(502), httpx2.Response(503), _search_response())
+
+    result = _connector(handler).search_issues(IssueFilter())
+
+    assert result.total_count == 0
+    assert len(requests) == 3
+
+
+def test_server_errors_give_up_after_the_configured_retries(waits: list[float]) -> None:
+    handler, requests = _responses(*[httpx2.Response(500)] * 3)
+
+    with pytest.raises(GitHubUnavailableError, match="500"):
+        _connector(handler, server_error_retries=2).search_issues(IssueFilter())
+
+    assert len(requests) == 3
+
+
+def test_a_timeout_is_retried_once(waits: list[float]) -> None:
+    handler, requests = _responses(httpx2.ReadTimeout, _search_response())
+
+    result = _connector(handler).search_issues(IssueFilter())
+
+    assert result.total_count == 0
+    assert len(requests) == 2
+    assert waits == [1]
+
+
+def test_a_second_timeout_fails(waits: list[float]) -> None:
+    handler, requests = _responses(httpx2.ReadTimeout, httpx2.ReadTimeout)
+
+    with pytest.raises(GitHubUnavailableError, match="timed out"):
+        _connector(handler).search_issues(IssueFilter())
+
+    assert len(requests) == 2
+
+
+def test_client_errors_are_not_retried(waits: list[float]) -> None:
+    handler, requests = _responses(httpx2.Response(422, json={"message": "Validation Failed"}))
+
+    with pytest.raises(GitHubRequestError):
+        _connector(handler).search_issues(IssueFilter())
+
+    assert len(requests) == 1
+    assert waits == []

@@ -53,6 +53,15 @@ class IssueSearchResult(BaseModel):
     issues: tuple[Issue, ...]
 
 
+class Labels(BaseModel):
+    """The repository's label names. ``truncated`` is true if more exist than were read."""
+
+    model_config = ConfigDict(frozen=True)
+
+    names: tuple[str, ...]
+    truncated: bool
+
+
 class Comments(BaseModel):
     """An issue's comments, oldest first. ``truncated`` is true if more exist than were read."""
 

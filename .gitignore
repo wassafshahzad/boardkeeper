@@ -27,3 +27,5 @@ dist/
 # Personal Claude Code settings
 .claude/settings.local.json
 CLAUDE.local.md
+# Personal task list
+task.md

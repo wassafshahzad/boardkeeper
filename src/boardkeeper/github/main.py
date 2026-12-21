@@ -7,23 +7,29 @@ Errors are defined in ``boardkeeper.github.errors``.
 """
 
 from collections.abc import Iterable, Sequence
+from contextlib import ExitStack
 from datetime import timedelta
 from itertools import islice
-from typing import Any
+from types import TracebackType
+from typing import Any, Final, Self
 
 import httpx2
 from githubkit import GitHub
 from githubkit.exception import GitHubException, RateLimitExceeded, RequestTimeout
 from githubkit.retry import RetryChainDecision, RetryDecisionFunc, RetryOption, RetryServerError
-from githubkit_schemas.latest.models import Issue as GitHubIssue
-from githubkit_schemas.latest.models import IssueComment as GitHubComment
-from githubkit_schemas.latest.models import IssueSearchResultItem as GitHubSearchItem
-from githubkit_schemas.latest.models import SimpleUser
+from githubkit_schemas.v2026_03_10.models import Issue as GitHubIssue
+from githubkit_schemas.v2026_03_10.models import IssueComment as GitHubComment
+from githubkit_schemas.v2026_03_10.models import IssueSearchResultItem as GitHubSearchItem
+from githubkit_schemas.v2026_03_10.models import Label as GitHubLabel
+from githubkit_schemas.v2026_03_10.models import SimpleUser
 
 from boardkeeper.github.errors import IssueNotFoundError, translate_errors
 from boardkeeper.github.filters import IssueFilter
-from boardkeeper.github.model import Comment, Comments, Issue, IssueSearchResult
+from boardkeeper.github.model import Comment, Comments, Issue, IssueSearchResult, Labels
 from boardkeeper.settings import GitHubSettings
+
+API_VERSION: Final = "2026-03-10"
+_MAX_PER_PAGE = 100
 
 
 def _retry_briefly(max_rate_limit_wait: timedelta) -> RetryDecisionFunc:
@@ -118,12 +124,33 @@ def _to_comment(comment: GitHubComment) -> Comment:
 
 
 class GitHubConnector:
+    """Reads one repository's issues.
+
+    Use it as a context manager (``with connector:``) to reuse one HTTP connection for every
+    request; without it, each request opens its own connection.
+    """
+
     def __init__(self, settings: GitHubSettings, client: GitHub[Any] | None = None) -> None:
         self._owner = settings.owner
         self._repo = settings.repository
-        self._per_page = settings.per_page
+        self._comments_per_page = settings.comments_per_page
         self._max_comment_pages = settings.max_comment_pages
+        self._max_label_pages = settings.max_label_pages
         self._client = client or build_client(settings)
+        self._rest = self._client.rest(API_VERSION)
+        self._connection = ExitStack()
+
+    def __enter__(self) -> Self:
+        self._connection.enter_context(self._client)
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self._connection.__exit__(exc_type, exc_value, traceback)
 
     def search_issues(self, issue_filter: IssueFilter) -> IssueSearchResult:
         """Search this repository, highest or newest first, in one request.
@@ -134,7 +161,7 @@ class GitHubConnector:
         """
         query = f"repo:{self._owner}/{self._repo} {issue_filter.to_query()}".strip()
         with translate_errors():
-            result = self._client.rest.search.issues_and_pull_requests(
+            result = self._rest.search.issues_and_pull_requests(
                 q=query,
                 sort=issue_filter.sort,
                 order="desc",
@@ -154,7 +181,7 @@ class GitHubConnector:
         repository (githubkit follows GitHub's redirect to the new location).
         """
         with translate_errors(issue_number=number):
-            issue = self._client.rest.issues.get(self._owner, self._repo, number).parsed_data
+            issue = self._rest.issues.get(self._owner, self._repo, number).parsed_data
         if issue.pull_request:
             raise IssueNotFoundError(number, "is a pull request")
         if issue.number != number or not self._is_this_repo(issue.repository_url):
@@ -175,18 +202,37 @@ class GitHubConnector:
         as complete.
         """
         self.get_issue(number)
-        limit = self._max_comment_pages * self._per_page
+        limit = self._max_comment_pages * self._comments_per_page
         pages: Iterable[GitHubComment] = self._client.rest.paginate(
-            self._client.rest.issues.list_comments,
+            self._rest.issues.list_comments,
             owner=self._owner,
             repo=self._repo,
             issue_number=number,
-            per_page=self._per_page,
+            per_page=self._comments_per_page,
         )
         with translate_errors(issue_number=number):
             # Read one extra comment to find out whether there are more than the limit.
             read = list(islice(pages, limit + 1))
         return Comments(
             items=tuple(_to_comment(comment) for comment in read[:limit]),
+            truncated=len(read) > limit,
+        )
+
+    def get_labels(self) -> Labels:
+        """Return the repository's label names, in GitHub's order, up to a limit.
+
+        ``truncated`` is true if the repository has more labels than were read.
+        """
+        limit = self._max_label_pages * _MAX_PER_PAGE
+        pages: Iterable[GitHubLabel] = self._client.rest.paginate(
+            self._rest.issues.list_labels_for_repo,
+            owner=self._owner,
+            repo=self._repo,
+            per_page=_MAX_PER_PAGE,
+        )
+        with translate_errors():
+            read = list(islice(pages, limit + 1))
+        return Labels(
+            names=tuple(label.name for label in read[:limit]),
             truncated=len(read) > limit,
         )
