@@ -13,6 +13,11 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 SearchSort = Literal["created", "updated", "comments", "reactions", "interactions"]
 _LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$")
 
+_WORD = re.compile(r"^[^\W_](?:[\w.'-]*[^\W_])?$")
+_OPERATORS = frozenset({"AND", "OR", "NOT"})
+MAX_TEXT_WORDS = 5
+MAX_TEXT_LENGTH = 100
+
 
 class IssueFilter(BaseModel):
     """Which issues to return, as a GitHub search query. Issues must have all ``labels``."""
@@ -25,6 +30,8 @@ class IssueFilter(BaseModel):
     unassigned: bool = False
     include_pull_requests: bool = False
     created_after: datetime | None = None
+    # Keywords matched against the title, body and comments (GitHub's keyword search).
+    text: str | None = None
     sort: SearchSort = "created"  # always highest or newest first
     limit: int = Field(default=10, ge=1, le=100)
 
@@ -52,6 +59,23 @@ class IssueFilter(BaseModel):
             raise ValueError("created_after needs a time zone (use UTC)")
         return created_after.astimezone(UTC)
 
+    @field_validator("text")
+    @classmethod
+    def _check_text(cls, text: str | None) -> str | None:
+        if text is None:
+            return None
+        words = text.split()
+        if not words:
+            return None
+        if len(words) > MAX_TEXT_WORDS or len(text) > MAX_TEXT_LENGTH:
+            raise ValueError(
+                f"text: at most {MAX_TEXT_WORDS} words and {MAX_TEXT_LENGTH} characters"
+            )
+        for word in words:
+            if word in _OPERATORS or not _WORD.match(word):
+                raise ValueError(f"text: only plain words are allowed, not {word!r}")
+        return " ".join(words)
+
     @model_validator(mode="after")
     def _check(self) -> Self:
         if self.assignee is not None and self.unassigned:
@@ -72,4 +96,6 @@ class IssueFilter(BaseModel):
             parts.append(f"assignee:{self.assignee}")
         if self.created_after is not None:
             parts.append(f"created:>={self.created_after:%Y-%m-%dT%H:%M:%SZ}")
+        if self.text is not None:
+            parts.append(self.text)
         return " ".join(parts)

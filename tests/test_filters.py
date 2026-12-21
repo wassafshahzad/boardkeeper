@@ -116,3 +116,72 @@ def test_filter_is_frozen() -> None:
 
     with pytest.raises(ValidationError):
         issue_filter.limit = 50
+
+
+# --- text (keyword search) ---
+
+
+def test_text_is_added_as_plain_keywords() -> None:
+    issue_filter = IssueFilter(labels=("bug",), text="login timeout")
+
+    assert issue_filter.to_query() == 'is:issue is:open label:"bug" login timeout'
+
+
+def test_text_whitespace_is_normalized() -> None:
+    assert IssueFilter(text="  login \t  timeout\n").text == "login timeout"
+
+
+@pytest.mark.parametrize("text", ["", "   "])
+def test_empty_text_means_no_keywords(text: str) -> None:
+    issue_filter = IssueFilter(text=text)
+
+    assert issue_filter.text is None
+    assert issue_filter.to_query() == "is:issue is:open"
+
+
+@pytest.mark.parametrize(
+    "text", ["node.js", "can't", "e2e-tests", "snake_case", "v1.2", "café", "500", "OAuth2"]
+)
+def test_plain_words_are_accepted(text: str) -> None:
+    assert IssueFilter(text=text).text == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "repo:other/private",  # would widen the search to another repository
+        "is:pr",
+        "label:security",
+        "assignee:octocat",
+        '"exact phrase"',
+        "-wontfix",  # NOT
+        "login OR crash",
+        "login AND crash",
+        "NOT crash",
+        "(login)",
+        "crash*",
+        "_private",
+        "trailing.",
+        "a/b",
+        "<script>",
+        "@octocat",
+        "#123",
+    ],
+)
+def test_search_syntax_in_text_is_rejected(text: str) -> None:
+    with pytest.raises(ValidationError, match="only plain words"):
+        IssueFilter(text=text)
+
+
+def test_lowercase_boolean_words_are_plain_words() -> None:
+    assert IssueFilter(text="not working").text == "not working"
+
+
+def test_text_is_limited_to_five_words() -> None:
+    with pytest.raises(ValidationError, match="at most 5 words"):
+        IssueFilter(text="one two three four five six")
+
+
+def test_text_is_limited_to_100_characters() -> None:
+    with pytest.raises(ValidationError, match="100 characters"):
+        IssueFilter(text="a" * 101)

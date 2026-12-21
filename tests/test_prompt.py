@@ -126,6 +126,7 @@ def test_a_repository_without_labels_says_not_to_filter_by_label() -> None:
         "unassigned",
         "include_pull_requests",
         "created_within",
+        "text",
         "sort",
         "limit",
         "can_answer",
