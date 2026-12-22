@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 
 from boardkeeper.github.model import Labels
 
-PROMPT_VERSION = "2026-12-21.2"
+PROMPT_VERSION = "2026-12-21.3"
 
 DEFAULT_MAX_LABELS = 100
 
@@ -87,9 +87,11 @@ markdown or @mentions: the links are added by code.
 - issue_numbers: the issues your summary talks about, in the order of the results
 
 Rules for numbers in the summary:
-- Only use these numbers: the total count, the number of issues returned, issue numbers, comment \
-counts and reaction counts from the tool result, and 7 or 30 for the date ranges. Code checks this \
-and replaces the summary if it finds any other number.
+- Only use these numbers: the total count, the number of issues returned, the limit, issue \
+numbers, comment counts and reaction counts from the tool result, numbers that are part of a label \
+or keyword, and 7 or 30 for the date ranges. Code checks this, spelled-out numbers included, and \
+replaces the summary if it finds any other number.
+- Only refer to issues the tool returned, as #123.
 - Don't add, subtract or average numbers, and don't write dates as numbers; say "today" or "this \
 week" instead.
 - If the total count is larger than the number of issues returned, say so (for example "showing 10 \
